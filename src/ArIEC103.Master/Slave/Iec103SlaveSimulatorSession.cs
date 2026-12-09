@@ -40,6 +40,7 @@ public sealed class Iec103SlaveSimulatorSession
     private bool _pickupLatched;
     private bool _tripLatched;
     private double _currentAngle;
+    private TimeSpan _clockOffset;
 
     public Iec103SlaveSimulatorSession(Iec103SlaveSimulatorSettings settings, IByteTransport transport)
     {
@@ -126,6 +127,19 @@ public sealed class Iec103SlaveSimulatorSession
         var decoded = _parser.Decode(raw);
         AddEvent("RX", ClassFromRequest(decoded), decoded.ShortMeaning, ToHex(raw));
 
+        if (decoded.LinkAddress == BroadcastLinkAddress)
+        {
+            // IEC 60870-5-2 / IEC 60870-5-103 7.4.2: a broadcast (link address 255) is SEND/NO REPLY. A broadcast
+            // clock synchronization sets the clock; nothing is answered.
+            if (decoded.LinkControl is { Prm: true, FunctionCode: 4 } && decoded.Asdu?.TypeId == 6)
+            {
+                _counters.ClockSyncRequests++;
+                ApplyClockSync(decoded.Asdu);
+            }
+
+            return;
+        }
+
         if (decoded.LinkAddress.HasValue && decoded.LinkAddress.Value != _settings.LinkAddress)
         {
             AddEvent("STATE", "-", "Frame ignored", $"Link address mismatch. Expected {_settings.LinkAddress}, received {decoded.LinkAddress.Value}.");
@@ -171,16 +185,23 @@ public sealed class Iec103SlaveSimulatorSession
         {
             case 0: // reset remote link
                 _counters.ResetLinkRequests++;
+                // IEC 60870-5-103 7.4.1, table 8: reset CU is acknowledged and followed by the identification
+                // (ASDU 5, cause 4, INF 3) in class 1.
+                EnqueueIdentification(cot: 4, inf: 3);
                 await SendFixedAsync(0, acd: HasClass1Pending, dfc: false, "ACK reset remote link", "Link", cancellationToken).ConfigureAwait(false);
                 return;
 
             case 7: // reset FCB
                 _counters.ResetFcbRequests++;
+                // IEC 60870-5-103 7.4.1, table 8: reset FCB is followed by the identification (ASDU 5, cause 3, INF 2).
+                EnqueueIdentification(cot: 3, inf: 2);
                 await SendFixedAsync(0, acd: HasClass1Pending, dfc: false, "ACK reset FCB", "Link", cancellationToken).ConfigureAwait(false);
                 return;
 
             case 9: // request link status
-                await SendFixedAsync(0, acd: HasClass1Pending, dfc: _settings.DfcBusyMode, "ACK link status", "Link", cancellationToken).ConfigureAwait(false);
+                // IEC 60870-5-103 6.3 and IEC 60870-5-2 5.1: request status of link (function 9) is answered with
+                // status of link (function 11), not with ACK.
+                await SendFixedAsync(11, acd: HasClass1Pending, dfc: _settings.DfcBusyMode, "Status of link", "Link", cancellationToken).ConfigureAwait(false);
                 return;
 
             case 10: // request class 1
@@ -235,25 +256,41 @@ public sealed class Iec103SlaveSimulatorSession
         {
             case 7: // General Interrogation
                 _counters.GiRequests++;
-                SeedGeneralInterrogationBurst();
+                SeedGeneralInterrogationBurst(scn: asdu.DataBytes.Count >= 1 ? asdu.DataBytes[0] : (byte)0);
                 await SendFixedAsync(0, acd: HasClass1Pending, dfc: false, "ACK General Interrogation; ACD raised", "Class 2", cancellationToken).ConfigureAwait(false);
                 return;
 
             case 6: // Clock Sync
                 _counters.ClockSyncRequests++;
+                // IEC 60870-5-103 7.4.2: an addressed clock synchronization is confirmed by ASDU 6, cause 8, with the
+                // station's time after the synchronization, in class 1.
+                ApplyClockSync(asdu);
+                _class1Queue.Enqueue(ClockSyncConfirmation());
+                MarkQueueDepth();
                 await SendFixedAsync(0, acd: HasClass1Pending, dfc: false, "ACK Clock Synchronization", "Class 2", cancellationToken).ConfigureAwait(false);
                 return;
 
             case 20: // General command / user command. Used by simulator as protection reset command.
+                // IEC 60870-5-103 7.4.4: a general command is confirmed by ASDU 1 with the FUN and INF of the
+                // command, cause 20 (positive) or 21 (negative), the DCO as DPI and the RII as SIN, in class 1; a
+                // change of state it causes follows with cause 12 (remote operation).
+                var dco = asdu.DataBytes.Count >= 1 ? asdu.DataBytes[0] : (byte)0;
+                var rii = asdu.DataBytes.Count >= 2 ? asdu.DataBytes[1] : (byte)0;
+                var fun = (byte)(asdu.FunctionType ?? 0);
+                var inf = (byte)(asdu.InformationNumber ?? 0);
                 if (asdu.FunctionType == _settings.ResetCommandFun && asdu.InformationNumber == _settings.ResetCommandInf)
                 {
-                    ResetProtectionLatch("master reset command", DateTime.UtcNow);
+                    _class1Queue.Enqueue(DpiTimeTagged(fun, inf, dco, cot: 20, sin: rii));
+                    MarkQueueDepth();
+                    ResetProtectionLatch("master reset command", DateTime.UtcNow, cot: 12);
                     _counters.CommandResets++;
                     await SendFixedAsync(0, acd: HasClass1Pending, dfc: false, "ACK protection reset command", "Command", cancellationToken).ConfigureAwait(false);
                     return;
                 }
 
                 _counters.UnknownRequests++;
+                _class1Queue.Enqueue(DpiTimeTagged(fun, inf, dco, cot: 21, sin: rii));
+                MarkQueueDepth();
                 await SendFixedAsync(0, acd: HasClass1Pending, dfc: false, $"ACK unsupported command FUN={asdu.FunctionType}, INF={asdu.InformationNumber}", "Command", cancellationToken).ConfigureAwait(false);
                 return;
 
@@ -264,14 +301,15 @@ public sealed class Iec103SlaveSimulatorSession
         }
     }
 
-    private void SeedGeneralInterrogationBurst()
+    private void SeedGeneralInterrogationBurst(byte scn)
     {
-        EnqueueProtectionSnapshot(cot: 9);
+        // IEC 60870-5-103 7.4.3: the indications answer with cause 9 and the scan number of the interrogation as
+        // SIN, and the termination (ASDU 8) carries the same scan number.
+        EnqueueProtectionSnapshot(cot: 9, sin: scn);
         EnqueueCurrentSnapshot(cot: 9);
-        _class1Queue.Enqueue(Identification(fun: 100, inf: 2, text: "ARIEC103 IEC-103 SLAVE SIM"));
         if (_settings.SeedGiEnd)
         {
-            _class1Queue.Enqueue(GiEnd());
+            _class1Queue.Enqueue(GiEnd(scn));
         }
 
         MarkQueueDepth();
@@ -326,7 +364,7 @@ public sealed class Iec103SlaveSimulatorSession
         MarkQueueDepth();
     }
 
-    private void ResetProtectionLatch(string reason, DateTime utcNow)
+    private void ResetProtectionLatch(string reason, DateTime utcNow, byte cot = 1)
     {
         if (!_pickupLatched && !_tripLatched)
         {
@@ -337,12 +375,12 @@ public sealed class Iec103SlaveSimulatorSession
         var phase = _activePhase ?? ProtectionPhase.A;
         if (_tripLatched)
         {
-            _class1Queue.Enqueue(DpiTimeTagged(FunTrip, InfForPhase(phase), DpiOff, cot: 1));
+            _class1Queue.Enqueue(DpiTimeTagged(FunTrip, InfForPhase(phase), DpiOff, cot));
         }
 
         if (_pickupLatched)
         {
-            _class1Queue.Enqueue(DpiTimeTagged(FunPickup, InfForPhase(phase), DpiOff, cot: 1));
+            _class1Queue.Enqueue(DpiTimeTagged(FunPickup, InfForPhase(phase), DpiOff, cot));
         }
 
         _pickupLatched = false;
@@ -356,14 +394,14 @@ public sealed class Iec103SlaveSimulatorSession
         MarkQueueDepth();
     }
 
-    private void EnqueueProtectionSnapshot(byte cot)
+    private void EnqueueProtectionSnapshot(byte cot, byte sin)
     {
         foreach (var phase in new[] { ProtectionPhase.A, ProtectionPhase.B, ProtectionPhase.V })
         {
             var pickupOn = _pickupLatched && _activePhase == phase;
             var tripOn = _tripLatched && _activePhase == phase;
-            _class1Queue.Enqueue(DpiTimeTagged(FunPickup, InfForPhase(phase), pickupOn ? DpiOn : DpiOff, cot));
-            _class1Queue.Enqueue(DpiTimeTagged(FunTrip, InfForPhase(phase), tripOn ? DpiOn : DpiOff, cot));
+            _class1Queue.Enqueue(DpiTimeTagged(FunPickup, InfForPhase(phase), pickupOn ? DpiOn : DpiOff, cot, sin));
+            _class1Queue.Enqueue(DpiTimeTagged(FunTrip, InfForPhase(phase), tripOn ? DpiOn : DpiOff, cot, sin));
         }
     }
 
@@ -379,14 +417,14 @@ public sealed class Iec103SlaveSimulatorSession
     {
         var phase = NextCurrentPhase();
         _counters.CurrentFrames++;
-        return Measurand(fun: FunCurrent, inf: InfForPhase(phase), value: CurrentValueForPhase(phase), cot: 2);
+        return Measurand(fun: FunCurrent, inf: InfForPhase(phase), amps: CurrentValueForPhase(phase), cot: 2);
     }
 
     private IEnumerable<byte[]> BuildCurrentAsdus(byte cot)
     {
-        yield return Measurand(fun: FunCurrent, inf: 1, value: CurrentValueForPhase(ProtectionPhase.A), cot: cot);
-        yield return Measurand(fun: FunCurrent, inf: 2, value: CurrentValueForPhase(ProtectionPhase.B), cot: cot);
-        yield return Measurand(fun: FunCurrent, inf: 3, value: CurrentValueForPhase(ProtectionPhase.V), cot: cot);
+        yield return Measurand(fun: FunCurrent, inf: 1, amps: CurrentValueForPhase(ProtectionPhase.A), cot: cot);
+        yield return Measurand(fun: FunCurrent, inf: 2, amps: CurrentValueForPhase(ProtectionPhase.B), cot: cot);
+        yield return Measurand(fun: FunCurrent, inf: 3, amps: CurrentValueForPhase(ProtectionPhase.V), cot: cot);
     }
 
     private ProtectionPhase NextCurrentPhase()
@@ -395,7 +433,7 @@ public sealed class Iec103SlaveSimulatorSession
         return index == 1 ? ProtectionPhase.A : index == 2 ? ProtectionPhase.B : ProtectionPhase.V;
     }
 
-    private short CurrentValueForPhase(ProtectionPhase phase)
+    private double CurrentValueForPhase(ProtectionPhase phase)
     {
         _currentAngle += 0.29;
         var baseAmp = 110.0 + 12.0 * Math.Sin(_currentAngle + (int)phase);
@@ -405,7 +443,7 @@ public sealed class Iec103SlaveSimulatorSession
             baseAmp += 35.0 * Math.Sin(_currentAngle * 3.0);
         }
 
-        return checked((short)Math.Clamp((int)Math.Round(baseAmp * 100.0), 0, short.MaxValue));
+        return baseAmp;
     }
 
     private async Task SendFixedAsync(int functionCode, bool acd, bool dfc, string summary, string dataClass, CancellationToken cancellationToken)
@@ -448,37 +486,94 @@ public sealed class Iec103SlaveSimulatorSession
         AddEvent("TX", dataClass, summary, ToHex(frame));
     }
 
-    private byte[] DpiTimeTagged(byte fun, byte inf, byte dpi, byte cot)
+    // ASDU 1 (IEC 60870-5-103 7.3.1.1): DPI, CP32Time2a (four octets), SIN.
+    private byte[] DpiTimeTagged(byte fun, byte inf, byte dpi, byte cot, byte sin = 0)
     {
-        var time = Iec103AsduBuilder.EncodeCp32Time2a(DateTime.Now);
+        var time = Iec103AsduBuilder.EncodeCp32Time2a(StationTime);
         return new[]
         {
             (byte)0x01, (byte)0x81, cot, _settings.CommonAddress, fun, inf, dpi,
-            time[0], time[1], time[2], time[3], time[4]
+            time[0], time[1], time[2], time[3], sin
         };
     }
 
-    private byte[] Measurand(byte fun, byte inf, short value, byte cot)
+    // ASDU 9 (IEC 60870-5-103 7.3.1.8): VSQ with SQ = 0 and the number of measurands, then one MEA of two octets per
+    // measurand. MEA (7.2.6.8): OV in bit 1, ER in bit 2, MVAL in bits 4 to 16, a 13-bit two's complement fraction of
+    // the full scale (CurrentFullScaleAmps).
+    private byte[] Measurand(byte fun, byte inf, double amps, byte cot)
     {
+        var mval = (int)Math.Round(amps / _settings.CurrentFullScaleAmps * 4096.0);
+        var overflow = mval > 4095 || mval < -4096;
+        mval = Math.Clamp(mval, -4096, 4095);
+        var mea = (ushort)(((mval << 3) & 0xFFF8) | (overflow ? 0x01 : 0x00));
         return new[]
         {
-            (byte)0x09, (byte)0x81, cot, _settings.CommonAddress, fun, inf,
-            (byte)(value & 0xFF), (byte)((value >> 8) & 0xFF), (byte)0x00
+            (byte)0x09, (byte)0x01, cot, _settings.CommonAddress, fun, inf,
+            (byte)(mea & 0xFF), (byte)(mea >> 8)
         };
     }
 
-    private byte[] Identification(byte fun, byte inf, string text)
+    // ASDU 5 (IEC 60870-5-103 7.3.1.5): COL, eight ASCII characters, four octets of software identification; cause
+    // and INF from table 8.
+    private byte[] Identification(byte cot, byte inf)
     {
-        var ascii = System.Text.Encoding.ASCII.GetBytes(text);
-        return new[] { (byte)0x05, (byte)0x81, (byte)0x03, _settings.CommonAddress, fun, inf }
-            .Concat(ascii.Take(24))
+        var version = typeof(Iec103SlaveSimulatorSession).Assembly.GetName().Version ?? new Version(0, 0);
+        return new byte[] { 0x05, 0x81, cot, _settings.CommonAddress, IdentificationFun, inf, CompatibilityLevel }
+            .Concat(System.Text.Encoding.ASCII.GetBytes(IdentificationText.PadRight(8).Substring(0, 8)))
+            .Concat(new[] { (byte)version.Major, (byte)version.Minor, (byte)Math.Max(0, version.Build), (byte)Math.Max(0, version.Revision) })
             .ToArray();
     }
 
-    private byte[] GiEnd() => new[]
+    private void EnqueueIdentification(byte cot, byte inf)
     {
-        (byte)0x08, (byte)0x81, (byte)0x0A, _settings.CommonAddress, (byte)0xFF, (byte)0x00, (byte)0x00
+        _class1Queue.Enqueue(Identification(cot, inf));
+        MarkQueueDepth();
+    }
+
+    // ASDU 8 (IEC 60870-5-103 7.3.1.7): the scan number of the general interrogation it terminates.
+    private byte[] GiEnd(byte scn) => new[]
+    {
+        (byte)0x08, (byte)0x81, (byte)0x0A, _settings.CommonAddress, (byte)0xFF, (byte)0x00, scn
     };
+
+    private DateTime StationTime => DateTime.Now + _clockOffset;
+
+    // ASDU 6 (IEC 60870-5-103 7.3.1.6, 7.4.2): the clock is set to the CP56Time2a received; a time flagged invalid
+    // (IV) or not a date is not applied.
+    private void ApplyClockSync(AsduDecode asdu)
+    {
+        var b = asdu.DataBytes;
+        if (b.Count < 7 || (b[2] & 0x80) != 0)
+        {
+            AddEvent("STATE", "Class 2", "Clock synchronization not applied", "Time missing or flagged invalid.");
+            return;
+        }
+
+        try
+        {
+            var received = new DateTime(2000 + (b[6] & 0x7F), b[5] & 0x0F, b[4] & 0x1F, b[3] & 0x1F, b[2] & 0x3F, 0, DateTimeKind.Local)
+                .AddMilliseconds(b[0] | (b[1] << 8));
+            _clockOffset = received - DateTime.Now;
+            AddEvent("STATE", "Class 2", "Clock synchronized", $"Station time {received:yyyy-MM-dd HH:mm:ss.fff}.");
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            AddEvent("STATE", "Class 2", "Clock synchronization not applied", "Time is not a valid date.");
+        }
+    }
+
+    private byte[] ClockSyncConfirmation()
+    {
+        var t = StationTime;
+        var ms = (ushort)(t.Second * 1000 + t.Millisecond);
+        var dayOfWeek = t.DayOfWeek == DayOfWeek.Sunday ? 7 : (int)t.DayOfWeek;
+        return new[]
+        {
+            (byte)0x06, (byte)0x81, (byte)0x08, _settings.CommonAddress, (byte)0xFF, (byte)0x00,
+            (byte)(ms & 0xFF), (byte)(ms >> 8), (byte)t.Minute, (byte)t.Hour, (byte)(t.Day | (dayOfWeek << 5)),
+            (byte)t.Month, (byte)(t.Year % 100)
+        };
+    }
 
     private void MarkQueueDepth() => _counters.Class1QueueMaxDepth = Math.Max(_counters.Class1QueueMaxDepth, _class1Queue.Count);
 
@@ -539,6 +634,10 @@ public sealed class Iec103SlaveSimulatorSession
 
     private static string ToHex(IReadOnlyList<byte> bytes) => string.Join(" ", bytes.Select(x => x.ToString("X2")));
 
+    private const byte BroadcastLinkAddress = 255;
+    private const byte IdentificationFun = 100;
+    private const byte CompatibilityLevel = 2;
+    private const string IdentificationText = "ARIEC103";
     private const byte FunPickup = 160;
     private const byte FunTrip = 161;
     private const byte FunCurrent = 144;

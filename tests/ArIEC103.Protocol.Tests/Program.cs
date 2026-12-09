@@ -7,6 +7,7 @@ using ArIEC103.Core.Parsing;
 using ArIEC103.Master;
 using ArIEC103.Master.Model;
 using ArIEC103.Master.Protocol;
+using ArIEC103.Master.Slave;
 using ArIEC103.Master.Transport;
 
 namespace ArIEC103.Protocol.Tests;
@@ -27,7 +28,13 @@ internal static class Program
             ("Sanitized Type 9 measurand test vector decodes", TestVectorType9Measurand),
             ("Sanitized private ASDU test vector stays transparent", TestVectorPrivateAsdu),
             ("Master FCB is held after timeout and advances only after valid response", TestFcbHeldAfterTimeout),
-            ("Master FCB is held after invalid checksum response", TestFcbHeldAfterInvalidChecksum)
+            ("Master FCB is held after invalid checksum response", TestFcbHeldAfterInvalidChecksum),
+            ("Slave simulator answers request status of link with status of link", TestSlaveAnswersStatusOfLink),
+            ("Slave simulator identifies itself after reset CU and reset FCB", TestSlaveIdentifiesAfterReset),
+            ("Slave simulator answers GI with its scan number", TestSlaveGiCarriesScanNumber),
+            ("Slave simulator sends measurands as ASDU 9 with MEA", TestSlaveMeasurandsAreMea),
+            ("Slave simulator confirms general commands", TestSlaveConfirmsCommands),
+            ("Slave simulator confirms an addressed clock synchronization only", TestSlaveConfirmsClockSync)
         };
 
         var failed = 0;
@@ -208,6 +215,138 @@ internal static class Program
         AssertEqual((byte)0x5B, transport.Writes[1][1], "second Class 2 control must still use FCB=0 after invalid response");
         AssertEqual((byte)0x7B, transport.Writes[2][1], "third Class 2 control must use FCB=1 after valid response");
     }
+
+    private static async Task TestSlaveAnswersStatusOfLink()
+    {
+        var replies = await RunSlaveAsync(PrimaryFixed(9));
+        AssertEqual(1, replies.Count, "reply count");
+        AssertFalse(replies[0].LinkControl!.Prm, "reply must be secondary");
+        AssertEqual(11, replies[0].LinkControl!.FunctionCode, "status of link function code");
+    }
+
+    private static async Task TestSlaveIdentifiesAfterReset()
+    {
+        var replies = await RunSlaveAsync(PrimaryFixed(0), PrimaryFixed(10), PrimaryFixed(7), PrimaryFixed(10));
+        AssertEqual(4, replies.Count, "reply count");
+        AssertEqual(0, replies[0].LinkControl!.FunctionCode, "reset CU is acknowledged");
+        AssertEqual(true, replies[0].LinkControl!.Acd, "ACD announces the identification");
+        AssertIdentification(replies[1].Asdu, cot: 4, inf: 3);
+        AssertIdentification(replies[3].Asdu, cot: 3, inf: 2);
+    }
+
+    private static void AssertIdentification(AsduDecode? asdu, int cot, int inf)
+    {
+        AssertNotNull(asdu, "identification ASDU");
+        AssertEqual(5, asdu!.TypeId, "identification type");
+        AssertEqual(cot, asdu.CauseOfTransmission, "identification cause");
+        AssertEqual(inf, asdu.InformationNumber, "identification INF");
+        AssertEqual(13, asdu.DataBytes.Count, "COL, 8 characters and 4 octets of software identification");
+        AssertEqual((byte)2, asdu.DataBytes[0], "compatibility level");
+        AssertEqual("ARIEC103", System.Text.Encoding.ASCII.GetString(asdu.DataBytes.Skip(1).Take(8).ToArray()), "manufacturer");
+    }
+
+    private static async Task TestSlaveGiCarriesScanNumber()
+    {
+        var frames = new List<byte[]> { PrimaryVariable(new byte[] { 0x07, 0x81, 0x09, 0x01, 0xFF, 0x00, 42 }) };
+        frames.AddRange(Enumerable.Range(0, 11).Select(_ => PrimaryFixed(10)));
+        var replies = await RunSlaveAsync(frames.ToArray());
+        var asdus = replies.Select(r => r.Asdu).Where(a => a is not null).Select(a => a!).ToList();
+        AssertEqual(10, asdus.Count, "six indications, three measurands and the termination");
+        foreach (var a in asdus.Where(a => a.TypeId == 1))
+        {
+            AssertEqual(9, a.CauseOfTransmission, "indication cause");
+            AssertEqual(6, a.DataBytes.Count, "DPI, CP32Time2a and SIN");
+            AssertEqual((byte)42, a.DataBytes[5], "SIN is the scan number");
+        }
+
+        var end = asdus.Last();
+        AssertEqual(8, end.TypeId, "termination type");
+        AssertEqual((byte)42, end.DataBytes[0], "termination carries the scan number");
+        AssertEqual(9, replies.Last().LinkControl!.FunctionCode, "class 1 empty after the termination");
+    }
+
+    private static async Task TestSlaveMeasurandsAreMea()
+    {
+        var replies = await RunSlaveAsync(PrimaryFixed(11));
+        var a = replies.Single().Asdu;
+        AssertNotNull(a, "measurand ASDU");
+        AssertEqual(9, a!.TypeId, "measurand type");
+        AssertEqual((byte)0x01, a.Vsq, "SQ = 0, one measurand");
+        AssertEqual(2, a.DataBytes.Count, "one MEA of two octets");
+        var mea = a.DataBytes[0] | (a.DataBytes[1] << 8);
+        AssertEqual(0, mea & 0x07, "OV, ER and RES clear");
+        var amps = (short)mea / 8 / 4096.0 * 1200.0;
+        AssertTrue(amps is > 90 and < 130, $"current in its range: {amps}");
+    }
+
+    private static async Task TestSlaveConfirmsCommands()
+    {
+        var replies = await RunSlaveAsync(
+            PrimaryVariable(new byte[] { 0x14, 0x81, 0x14, 0x01, 255, 19, 2, 7 }), PrimaryFixed(10),
+            PrimaryVariable(new byte[] { 0x14, 0x81, 0x14, 0x01, 160, 16, 1, 8 }), PrimaryFixed(10));
+        AssertEqual(0, replies[0].LinkControl!.FunctionCode, "command acknowledged on the link");
+        AssertCommandAck(replies[1].Asdu, cot: 20, fun: 255, inf: 19, dpi: 2, rii: 7);
+        AssertCommandAck(replies[3].Asdu, cot: 21, fun: 160, inf: 16, dpi: 1, rii: 8);
+    }
+
+    private static void AssertCommandAck(AsduDecode? asdu, int cot, int fun, int inf, byte dpi, byte rii)
+    {
+        AssertNotNull(asdu, "command confirmation");
+        AssertEqual(1, asdu!.TypeId, "confirmation type");
+        AssertEqual(cot, asdu.CauseOfTransmission, "confirmation cause");
+        AssertEqual(fun, asdu.FunctionType, "confirmation FUN");
+        AssertEqual(inf, asdu.InformationNumber, "confirmation INF");
+        AssertEqual(dpi, asdu.DataBytes[0], "DCO as DPI");
+        AssertEqual(rii, asdu.DataBytes[5], "RII as SIN");
+    }
+
+    private static async Task TestSlaveConfirmsClockSync()
+    {
+        // 2030-01-02 (Wednesday) 03:04:05.678
+        var cp56 = new byte[] { 0x2E, 0x16, 4, 3, 2 | (3 << 5), 1, 30 };
+        var addressed = new byte[] { 0x06, 0x81, 0x08, 0x01, 0xFF, 0x00 }.Concat(cp56).ToArray();
+        var replies = await RunSlaveAsync(PrimaryVariable(addressed), PrimaryFixed(10));
+        AssertEqual(2, replies.Count, "reply count");
+        var a = replies[1].Asdu;
+        AssertNotNull(a, "clock synchronization confirmation");
+        AssertEqual(6, a!.TypeId, "confirmation type");
+        AssertEqual(8, a.CauseOfTransmission, "confirmation cause");
+        AssertEqual(7, a.DataBytes.Count, "CP56Time2a");
+        AssertEqual((byte)30, a.DataBytes[6], "year of the time set");
+        AssertEqual((byte)1, a.DataBytes[5], "month of the time set");
+        AssertEqual((byte)3, a.DataBytes[3], "hour of the time set");
+
+        var broadcast = new byte[] { 0x06, 0x81, 0x08, 0xFF, 0xFF, 0x00 }.Concat(cp56).ToArray();
+        var none = await RunSlaveAsync(Ft12FrameBuilder.Variable(Ft12FrameBuilder.BuildPrimaryControl(4), 255, broadcast));
+        AssertEqual(0, none.Count, "a broadcast is not answered");
+    }
+
+    private static async Task<List<Ft12FrameDecode>> RunSlaveAsync(params byte[][] masterFrames)
+    {
+        await using var transport = new ScriptedTransport();
+        foreach (var frame in masterFrames)
+        {
+            transport.EnqueueIncoming(frame);
+        }
+
+        var slave = new Iec103SlaveSimulatorSession(new Iec103SlaveSimulatorSettings
+        {
+            LinkAddress = 1,
+            CommonAddress = 1,
+            TurnaroundDelayMs = 0,
+            ResponseTimeoutMs = 50,
+            EnableProtectionBehavior = false
+        }, transport);
+        await slave.RunForAsync(TimeSpan.FromMilliseconds(500), CancellationToken.None).ConfigureAwait(false);
+        var parser = new Ft12Parser();
+        return transport.Writes.Select(w => parser.Decode(w)).ToList();
+    }
+
+    private static byte[] PrimaryFixed(int functionCode) =>
+        Ft12FrameBuilder.Fixed(Ft12FrameBuilder.BuildPrimaryControl(functionCode, fcv: functionCode is 10 or 11), linkAddress: 1);
+
+    private static byte[] PrimaryVariable(byte[] asdu) =>
+        Ft12FrameBuilder.Variable(Ft12FrameBuilder.BuildPrimaryControl(3, fcv: true), linkAddress: 1, asdu);
 
     private static Iec103MasterSession CreateShortTimeoutSession(ScriptedTransport transport)
     {

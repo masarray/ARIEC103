@@ -27,6 +27,8 @@ public sealed class Iec103SlaveSimulatorSettings
     public int RandomSeed { get; init; } = 103;
     public byte ResetCommandFun { get; init; } = 255;
     public byte ResetCommandInf { get; init; } = 19;
+    /// <summary>Current at the full scale of a measurand (MVAL 4095): 2.4 times a rated current of 500 A.</summary>
+    public double CurrentFullScaleAmps { get; init; } = 1200.0;
     public bool DfcBusyMode { get; init; }
     public bool SilentMode { get; init; }
     public bool BadChecksumMode { get; init; }
